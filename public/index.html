@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="es-PE">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#1c1915" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Control de obra" />
+    <title>Control de obra</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" href="/icons/icon-192.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <section id="login-view" class="login-view">
+        <div class="login-card">
+          <p class="eyebrow">Lima · soles</p>
+          <h1>Control de obra</h1>
+          <p class="lede">Obras, avance, pago del sábado y compras de materiales.</p>
+          <form id="login-form">
+            <label>
+              Usuario
+              <input id="login-usuario" name="usuario" autocomplete="username" required />
+            </label>
+            <label>
+              Clave
+              <input id="login-clave" name="clave" type="password" autocomplete="current-password" required />
+            </label>
+            <p id="login-error" class="error" hidden></p>
+            <button type="submit" class="btn primary">Entrar</button>
+          </form>
+        </div>
+      </section>
+
+      <section id="main-view" class="main-view" hidden>
+        <header class="topbar">
+          <div>
+            <p class="eyebrow" id="rol-label">Control de obra</p>
+            <h1 id="hola-label">Hola</h1>
+          </div>
+          <button type="button" id="logout-btn" class="btn ghost">Salir</button>
+        </header>
+
+        <p id="sync-banner" class="sync-banner" hidden>Actualizado desde la otra cuenta</p>
+        <p id="flash" class="flash" hidden></p>
+
+        <main id="contenido"></main>
+
+        <nav class="tabbar" aria-label="Secciones">
+          <button type="button" data-tab="obras" class="tab active">Obras</button>
+          <button type="button" data-tab="pagos" class="tab">Pagos</button>
+          <button type="button" data-tab="compras" class="tab">Compras</button>
+        </nav>
+      </section>
+    </div>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>
