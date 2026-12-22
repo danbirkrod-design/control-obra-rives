@@ -4,8 +4,11 @@ import { calcularLiquidacion } from "./calc.js";
 import { parseMoney, roundMoney } from "./money.js";
 import {
   COMPRA_DEDUPE_WINDOW_MS,
+  applyComprasDedupeMigrationOnce,
   compraFingerprint,
   dedupeBuckets,
+  dedupeComprasExactas,
+  hayComprasDuplicadas,
   isUniqueConstraintError,
   legacyIdempotencyKey,
   normalizeIdempotencyKey,
@@ -27,7 +30,7 @@ const FOTO_PARTE = 700 * 1024; // D1 admite hasta 2 MB por fila; usamos partes d
 const MAX_FIRMA_CHARS = 400 * 1024;
 const PBKDF2_ITER = 100000;
 
-const SCHEMA = "-- Esquema Control de obra para Cloudflare D1 (SQLite)\nCREATE TABLE IF NOT EXISTS users (\n  id INTEGER PRIMARY KEY,\n  usuario TEXT NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  rol TEXT NOT NULL CHECK (rol IN ('dueno', 'maestro')),\n  clave_hash TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  expires_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS obras (\n  id INTEGER PRIMARY KEY,\n  numero INTEGER NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  descripcion TEXT NOT NULL DEFAULT '',\n  precio_acordado REAL NOT NULL,\n  estado TEXT NOT NULL CHECK (estado IN ('en_proceso', 'terminada')),\n  avance REAL NOT NULL DEFAULT 0,\n  avance_liquidado REAL NOT NULL DEFAULT 0,\n  valor_liquidado REAL NOT NULL DEFAULT 0,\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS avance_eventos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  avance REAL NOT NULL,\n  estado TEXT NOT NULL,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS adelantos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER REFERENCES obras(id),\n  monto REAL NOT NULL,\n  fecha TEXT NOT NULL,\n  nota TEXT NOT NULL DEFAULT '',\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  pago_id INTEGER REFERENCES pagos(id)\n);\n\nCREATE TABLE IF NOT EXISTS pagos (\n  id INTEGER PRIMARY KEY,\n  viernes TEXT NOT NULL UNIQUE,\n  sabado TEXT NOT NULL,\n  trabajo_ejecutado REAL NOT NULL,\n  adelantos REAL NOT NULL,\n  monto REAL NOT NULL,\n  saldo_adelanto REAL NOT NULL DEFAULT 0,\n  detalle_json TEXT NOT NULL,\n  confirmado_por INTEGER NOT NULL REFERENCES users(id),\n  confirmado_at TEXT NOT NULL,\n  firma_png TEXT,\n  firmado_por_nombre TEXT\n);\n\nCREATE TABLE IF NOT EXISTS compras (\n  id INTEGER PRIMARY KEY,\n  proveedor TEXT NOT NULL,\n  monto REAL NOT NULL,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  fecha TEXT NOT NULL,\n  foto_nombre TEXT NOT NULL,\n  foto_mime TEXT NOT NULL,\n  facturado_a TEXT NOT NULL,\n  ruc TEXT NOT NULL,\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  idempotency_key TEXT,\n  foto_sha256 TEXT\n);\n\nCREATE UNIQUE INDEX IF NOT EXISTS idx_compras_idempotency_key ON compras(idempotency_key);\n\nCREATE INDEX IF NOT EXISTS idx_compras_dedupe ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at);\n\n-- Fotos de comprobantes guardadas en D1 por partes (cada parte < 1 MB)\nCREATE TABLE IF NOT EXISTS fotos (\n  compra_id INTEGER NOT NULL REFERENCES compras(id),\n  parte INTEGER NOT NULL,\n  datos BLOB NOT NULL,\n  PRIMARY KEY (compra_id, parte)\n);\n\nCREATE TABLE IF NOT EXISTS login_intentos (\n  clave TEXT PRIMARY KEY,\n  cuenta INTEGER NOT NULL,\n  reinicio INTEGER NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS meta (\n  clave TEXT PRIMARY KEY,\n  valor INTEGER NOT NULL\n);\nINSERT OR IGNORE INTO meta (clave, valor) VALUES ('revision', 1);\n";
+const SCHEMA = "-- Esquema Control de obra para Cloudflare D1 (SQLite)\nCREATE TABLE IF NOT EXISTS users (\n  id INTEGER PRIMARY KEY,\n  usuario TEXT NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  rol TEXT NOT NULL CHECK (rol IN ('dueno', 'maestro')),\n  clave_hash TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  expires_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS obras (\n  id INTEGER PRIMARY KEY,\n  numero INTEGER NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  descripcion TEXT NOT NULL DEFAULT '',\n  precio_acordado REAL NOT NULL,\n  estado TEXT NOT NULL CHECK (estado IN ('en_proceso', 'terminada')),\n  avance REAL NOT NULL DEFAULT 0,\n  avance_liquidado REAL NOT NULL DEFAULT 0,\n  valor_liquidado REAL NOT NULL DEFAULT 0,\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS avance_eventos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  avance REAL NOT NULL,\n  estado TEXT NOT NULL,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS adelantos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER REFERENCES obras(id),\n  monto REAL NOT NULL,\n  fecha TEXT NOT NULL,\n  nota TEXT NOT NULL DEFAULT '',\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  pago_id INTEGER REFERENCES pagos(id)\n);\n\nCREATE TABLE IF NOT EXISTS pagos (\n  id INTEGER PRIMARY KEY,\n  viernes TEXT NOT NULL UNIQUE,\n  sabado TEXT NOT NULL,\n  trabajo_ejecutado REAL NOT NULL,\n  adelantos REAL NOT NULL,\n  monto REAL NOT NULL,\n  saldo_adelanto REAL NOT NULL DEFAULT 0,\n  detalle_json TEXT NOT NULL,\n  confirmado_por INTEGER NOT NULL REFERENCES users(id),\n  confirmado_at TEXT NOT NULL,\n  firma_png TEXT,\n  firmado_por_nombre TEXT\n);\n\nCREATE TABLE IF NOT EXISTS compras (\n  id INTEGER PRIMARY KEY,\n  proveedor TEXT NOT NULL,\n  monto REAL NOT NULL,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  fecha TEXT NOT NULL,\n  foto_nombre TEXT NOT NULL,\n  foto_mime TEXT NOT NULL,\n  facturado_a TEXT NOT NULL,\n  ruc TEXT NOT NULL,\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  idempotency_key TEXT,\n  foto_sha256 TEXT\n);\n\nCREATE UNIQUE INDEX IF NOT EXISTS idx_compras_idempotency_key ON compras(idempotency_key);\n\nCREATE INDEX IF NOT EXISTS idx_compras_dedupe ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at);\n\n-- Fotos de comprobantes guardadas en D1 por partes (cada parte < 1 MB)\nCREATE TABLE IF NOT EXISTS fotos (\n  compra_id INTEGER NOT NULL REFERENCES compras(id),\n  parte INTEGER NOT NULL,\n  datos BLOB NOT NULL,\n  PRIMARY KEY (compra_id, parte)\n);\n\nCREATE TABLE IF NOT EXISTS login_intentos (\n  clave TEXT PRIMARY KEY,\n  cuenta INTEGER NOT NULL,\n  reinicio INTEGER NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS meta (\n  clave TEXT PRIMARY KEY,\n  valor INTEGER NOT NULL\n);\nINSERT OR IGNORE INTO meta (clave, valor) VALUES ('revision', 1);\n\nCREATE TABLE IF NOT EXISTS schema_migrations (\n  id TEXT PRIMARY KEY,\n  applied_at TEXT NOT NULL\n);\n";
 
 const enc = new TextEncoder();
 
@@ -126,6 +129,8 @@ async function migrateSchema(db) {
   await db.prepare(
     "CREATE INDEX IF NOT EXISTS idx_compras_dedupe ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at)"
   ).run();
+  const cleanup = await applyComprasDedupeMigrationOnce(db, nowIso());
+  if (cleanup.eliminadas > 0) await bump(db);
 }
 
 // Crea las cuentas rives y maestro solo si no existen y si hay secretos con sus claves.
@@ -594,7 +599,24 @@ async function api(request, env, ctx, url) {
       JOIN obras o ON o.id = c.obra_id
       JOIN users u ON u.id = c.registrado_por
       ORDER BY c.fecha DESC, c.id DESC`));
-    return json({ facturacion: FACTURACION, compras: rows.map(compraPublica) });
+    const stored = await q.all(db, "SELECT * FROM compras");
+    return json({
+      facturacion: FACTURACION,
+      compras: rows.map(compraPublica),
+      hayDuplicados: hayComprasDuplicadas(stored),
+    });
+  }
+
+  if (p === "/api/compras/deduplicar" && method === "POST") {
+    needRole(ROLES.DUENO);
+    const result = await dedupeComprasExactas(db);
+    if (result.eliminadas > 0) await bump(db);
+    return json({
+      ok: true,
+      eliminadas: result.eliminadas,
+      grupos: result.grupos,
+      conservadas: result.conservadas,
+    });
   }
 
   if (p === "/api/compras" && method === "POST") {

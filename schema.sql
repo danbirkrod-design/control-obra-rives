@@ -105,3 +105,8 @@ CREATE TABLE IF NOT EXISTS meta (
   valor INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO meta (clave, valor) VALUES ('revision', 1);
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  id TEXT PRIMARY KEY,
+  applied_at TEXT NOT NULL
+);
