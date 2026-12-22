@@ -16,6 +16,7 @@ const state = {
   pagos: [],
   adelantos: [],
   compras: [],
+  hayDuplicados: false,
   facturacion: null,
   events: null,
 };
@@ -26,6 +27,7 @@ const compraCapture = {
   idempotencyKey: storedCapture?.idempotencyKey || createIdempotencyKey(),
   draft: storedCapture?.draft || null,
   pendingDeleteId: null,
+  pendingDedupe: false,
 };
 
 const loginView = document.getElementById("login-view");
@@ -143,6 +145,7 @@ async function refreshAll(render = true) {
   state.pagos = pagos.pagos;
   state.adelantos = adelantos.adelantos;
   state.compras = compras.compras;
+  state.hayDuplicados = Boolean(compras.hayDuplicados);
   state.facturacion = facturacion;
   if (compraLock.locked && state.tab === "compras") return;
   renderTab();
@@ -382,11 +385,43 @@ function setCompraSubmitUi(busy) {
   });
 }
 
+function hayDuplicadosVisibles(compras) {
+  return Boolean(state.hayDuplicados) || compras.some((compra) => compra.posibleDuplicado);
+}
+
+function renderDedupeBanner(compras) {
+  const bannerEl = document.getElementById("compras-dedupe");
+  if (!bannerEl) return;
+  const esDueno = state.user?.rol === "dueno";
+  if (!esDueno || !hayDuplicadosVisibles(compras)) {
+    bannerEl.innerHTML = "";
+    compraCapture.pendingDedupe = false;
+    return;
+  }
+  bannerEl.innerHTML = compraCapture.pendingDedupe
+    ? `<article class="card duplicate">
+        <h2>Limpiar duplicados</h2>
+        <p class="muted">Se conservará una sola compra de cada grupo repetido y se eliminarán las copias exactas. Esta acción no se puede deshacer.</p>
+        <div class="compra-actions">
+          <button class="btn danger" type="button" data-confirm-dedupe="1">Sí, limpiar duplicados</button>
+          <button class="btn ghost" type="button" data-cancel-dedupe="1">Cancelar</button>
+        </div>
+      </article>`
+    : `<article class="card duplicate">
+        <h2>Compras duplicadas</h2>
+        <p class="muted">Hay compras repetidas por el error de captura. Puedes dejar un solo registro de cada una.</p>
+        <div class="compra-actions">
+          <button class="btn danger" type="button" data-dedupe-compras="1">Limpiar duplicados</button>
+        </div>
+      </article>`;
+}
+
 function renderComprasLista() {
   const listaEl = document.getElementById("compras-lista");
   if (!listaEl) return;
   const esDueno = state.user?.rol === "dueno";
   const compras = markDuplicateCompras(state.compras);
+  renderDedupeBanner(compras);
   listaEl.innerHTML = compras.length
     ? compras
         .map((compra) => {
@@ -453,6 +488,7 @@ function renderCompras() {
           : `<p class="muted">Primero debe existir al menos una obra.</p>`
       }
     </article>
+    <div id="compras-dedupe" class="stack"></div>
     <div id="compras-lista" class="stack"></div>
   `;
 
@@ -648,10 +684,38 @@ async function onDeleteCompra(compraId) {
   }
 }
 
+async function onDedupeCompras() {
+  try {
+    const result = await api("/api/compras/deduplicar", { method: "POST", body: "{}" });
+    compraCapture.pendingDedupe = false;
+    flash(result.eliminadas ? `Se eliminaron ${result.eliminadas} compras duplicadas.` : "No quedaban compras duplicadas.");
+    await refreshAll();
+  } catch (error) {
+    flash(error.message, true);
+  }
+}
+
 function onContenidoClick(event) {
+  if (event.target.closest("[data-dedupe-compras]")) {
+    compraCapture.pendingDedupe = true;
+    compraCapture.pendingDeleteId = null;
+    renderComprasLista();
+    document.querySelector("[data-confirm-dedupe]")?.scrollIntoView({ block: "center", behavior: "smooth" });
+    return;
+  }
+  if (event.target.closest("[data-cancel-dedupe]")) {
+    compraCapture.pendingDedupe = false;
+    renderComprasLista();
+    return;
+  }
+  if (event.target.closest("[data-confirm-dedupe]")) {
+    onDedupeCompras();
+    return;
+  }
   const deleteBtn = event.target.closest("[data-delete-compra]");
   if (deleteBtn) {
     compraCapture.pendingDeleteId = Number(deleteBtn.dataset.deleteCompra);
+    compraCapture.pendingDedupe = false;
     renderComprasLista();
     document.querySelector("[data-cancel-delete]")?.scrollIntoView({ block: "center", behavior: "smooth" });
     return;

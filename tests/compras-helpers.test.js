@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import {
   compraFingerprint,
   dedupeBuckets,
+  duplicateCompraIdsToDelete,
+  hayComprasDuplicadas,
   isUniqueConstraintError,
   legacyIdempotencyKey,
   normalizeIdempotencyKey,
+  pickKeeperCompra,
   uniqueById,
 } from "../src/compras.js";
 
@@ -57,5 +60,38 @@ describe("compras helpers", () => {
   it("detecta errores UNIQUE de D1/SQLite", () => {
     assert.equal(isUniqueConstraintError(new Error("UNIQUE constraint failed: compras.idempotency_key")), true);
     assert.equal(isUniqueConstraintError(new Error("otro error")), false);
+  });
+
+  it("elige el registro revisado o, si no hay, el más antiguo", () => {
+    assert.equal(pickKeeperCompra([{ id: 8 }, { id: 3 }, { id: 5 }]).id, 3);
+    assert.equal(pickKeeperCompra([{ id: 8, revisado: 1 }, { id: 3 }, { id: 5 }]).id, 8);
+  });
+
+  it("marca para borrar las copias exactas y conserva compras distintas del mismo día", () => {
+    const base = {
+      obra_id: 1,
+      registrado_por: 2,
+      fecha: "2026-12-22",
+      facturado_a: "LÍNEA AMARILLA S.A.C.",
+      ruc: "20613739484",
+      foto_mime: "image/jpeg",
+      foto_sha256: null,
+    };
+    const rows = [
+      { ...base, id: 1, proveedor: "Sodimac", monto: 10, created_at: "2026-12-22T10:00:00.000Z" },
+      { ...base, id: 2, proveedor: " sodimac ", monto: 10, created_at: "2026-12-22T10:00:02.000Z" },
+      { ...base, id: 3, proveedor: "Promart", monto: 20, created_at: "2026-12-22T11:00:00.000Z" },
+      { ...base, id: 4, proveedor: "Promart", monto: 20, created_at: "2026-12-22T11:00:01.000Z" },
+      { ...base, id: 5, proveedor: "Promart", monto: 20, created_at: "2026-12-22T11:00:02.000Z" },
+      { ...base, id: 6, proveedor: "Promart", monto: 20, created_at: "2026-12-22T11:00:03.000Z" },
+      { ...base, id: 7, proveedor: "Promart", monto: 20, created_at: "2026-12-22T11:00:04.000Z" },
+      { ...base, id: 8, proveedor: "Maestro", monto: 15, created_at: "2026-12-22T12:00:00.000Z" },
+      { ...base, id: 9, proveedor: "Maestro", monto: 18, created_at: "2026-12-22T12:05:00.000Z" },
+    ];
+    assert.deepEqual(duplicateCompraIdsToDelete(rows), [2, 4, 5, 6, 7]);
+    assert.equal(hayComprasDuplicadas(rows), true);
+    const cleaned = rows.filter((row) => ![2, 4, 5, 6, 7].includes(row.id));
+    assert.deepEqual(duplicateCompraIdsToDelete(cleaned), []);
+    assert.equal(hayComprasDuplicadas(cleaned), false);
   });
 });

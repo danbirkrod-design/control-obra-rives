@@ -1,4 +1,4 @@
-const CACHE = "control-obra-shell-v5";
+const CACHE = "control-obra-shell-v6";
 const SHELL = [
   "/",
   "/index.html",
@@ -10,6 +10,7 @@ const SHELL = [
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png",
 ];
+const NETWORK_FIRST = new Set(["/", "/index.html", "/app.js", "/compra-capture.js", "/styles.css"]);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));
@@ -25,6 +26,20 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
+function networkFirst(request) {
+  return fetch(request)
+    .then((response) => {
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE).then((cache) => cache.put(request, copy));
+      }
+      return response;
+    })
+    .catch(() =>
+      caches.match(request).then((cached) => cached || caches.match("/index.html"))
+    );
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (request.method !== "GET") return;
@@ -33,10 +48,8 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
-  if (request.mode === "navigate") {
-    event.respondWith(
-      fetch(request).catch(() => caches.match("/index.html"))
-    );
+  if (request.mode === "navigate" || NETWORK_FIRST.has(url.pathname)) {
+    event.respondWith(networkFirst(request));
     return;
   }
 
