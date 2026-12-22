@@ -179,25 +179,8 @@ export function hayComprasDuplicadas(rows, windowMs = COMPRA_EXACT_DUPLICATE_WIN
   return duplicateCompraIdsToDelete(rows, windowMs).length > 0;
 }
 
-async function compraChildTables(db) {
-  const tables = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).results || [];
-  const children = [];
-  for (const table of tables) {
-    const name = table.name;
-    if (!name || name === "compras" || name.startsWith("sqlite_")) continue;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
-    const fks = (await db.prepare(`PRAGMA foreign_key_list(${name})`).all()).results || [];
-    for (const fk of fks) {
-      if (fk.table === "compras" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(fk.from)) {
-        children.push({ table: name, column: fk.from });
-      }
-    }
-  }
-  if (!children.some((child) => child.table === "fotos" && child.column === "compra_id")) {
-    const fotos = tables.find((table) => table.name === "fotos");
-    if (fotos) children.push({ table: "fotos", column: "compra_id" });
-  }
-  return children;
+async function compraChildTables() {
+  return [{ table: "fotos", column: "compra_id" }];
 }
 
 async function keeperHasChildRows(db, child, keeperId) {
