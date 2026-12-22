@@ -3,6 +3,15 @@ import { FACTURACION, ROLES, ESTADOS } from "./constants.js";
 import { calcularLiquidacion } from "./calc.js";
 import { parseMoney, roundMoney } from "./money.js";
 import {
+  COMPRA_DEDUPE_WINDOW_MS,
+  compraFingerprint,
+  dedupeBuckets,
+  isUniqueConstraintError,
+  legacyIdempotencyKey,
+  normalizeIdempotencyKey,
+  uniqueById,
+} from "./compras.js";
+import {
   fridayOfPaymentWeek,
   limaDateISO,
   nowIso,
@@ -18,7 +27,7 @@ const FOTO_PARTE = 700 * 1024; // D1 admite hasta 2 MB por fila; usamos partes d
 const MAX_FIRMA_CHARS = 400 * 1024;
 const PBKDF2_ITER = 100000;
 
-const SCHEMA = "-- Esquema Control de obra para Cloudflare D1 (SQLite)\nCREATE TABLE IF NOT EXISTS users (\n  id INTEGER PRIMARY KEY,\n  usuario TEXT NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  rol TEXT NOT NULL CHECK (rol IN ('dueno', 'maestro')),\n  clave_hash TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  expires_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS obras (\n  id INTEGER PRIMARY KEY,\n  numero INTEGER NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  descripcion TEXT NOT NULL DEFAULT '',\n  precio_acordado REAL NOT NULL,\n  estado TEXT NOT NULL CHECK (estado IN ('en_proceso', 'terminada')),\n  avance REAL NOT NULL DEFAULT 0,\n  avance_liquidado REAL NOT NULL DEFAULT 0,\n  valor_liquidado REAL NOT NULL DEFAULT 0,\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS avance_eventos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  avance REAL NOT NULL,\n  estado TEXT NOT NULL,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS adelantos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER REFERENCES obras(id),\n  monto REAL NOT NULL,\n  fecha TEXT NOT NULL,\n  nota TEXT NOT NULL DEFAULT '',\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  pago_id INTEGER REFERENCES pagos(id)\n);\n\nCREATE TABLE IF NOT EXISTS pagos (\n  id INTEGER PRIMARY KEY,\n  viernes TEXT NOT NULL UNIQUE,\n  sabado TEXT NOT NULL,\n  trabajo_ejecutado REAL NOT NULL,\n  adelantos REAL NOT NULL,\n  monto REAL NOT NULL,\n  saldo_adelanto REAL NOT NULL DEFAULT 0,\n  detalle_json TEXT NOT NULL,\n  confirmado_por INTEGER NOT NULL REFERENCES users(id),\n  confirmado_at TEXT NOT NULL,\n  firma_png TEXT,\n  firmado_por_nombre TEXT\n);\n\nCREATE TABLE IF NOT EXISTS compras (\n  id INTEGER PRIMARY KEY,\n  proveedor TEXT NOT NULL,\n  monto REAL NOT NULL,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  fecha TEXT NOT NULL,\n  foto_nombre TEXT NOT NULL,\n  foto_mime TEXT NOT NULL,\n  facturado_a TEXT NOT NULL,\n  ruc TEXT NOT NULL,\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL\n);\n\n-- Fotos de comprobantes guardadas en D1 por partes (cada parte < 1 MB)\nCREATE TABLE IF NOT EXISTS fotos (\n  compra_id INTEGER NOT NULL REFERENCES compras(id),\n  parte INTEGER NOT NULL,\n  datos BLOB NOT NULL,\n  PRIMARY KEY (compra_id, parte)\n);\n\nCREATE TABLE IF NOT EXISTS login_intentos (\n  clave TEXT PRIMARY KEY,\n  cuenta INTEGER NOT NULL,\n  reinicio INTEGER NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS meta (\n  clave TEXT PRIMARY KEY,\n  valor INTEGER NOT NULL\n);\nINSERT OR IGNORE INTO meta (clave, valor) VALUES ('revision', 1);\n";
+const SCHEMA = "-- Esquema Control de obra para Cloudflare D1 (SQLite)\nCREATE TABLE IF NOT EXISTS users (\n  id INTEGER PRIMARY KEY,\n  usuario TEXT NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  rol TEXT NOT NULL CHECK (rol IN ('dueno', 'maestro')),\n  clave_hash TEXT NOT NULL,\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  expires_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS obras (\n  id INTEGER PRIMARY KEY,\n  numero INTEGER NOT NULL UNIQUE,\n  nombre TEXT NOT NULL,\n  descripcion TEXT NOT NULL DEFAULT '',\n  precio_acordado REAL NOT NULL,\n  estado TEXT NOT NULL CHECK (estado IN ('en_proceso', 'terminada')),\n  avance REAL NOT NULL DEFAULT 0,\n  avance_liquidado REAL NOT NULL DEFAULT 0,\n  valor_liquidado REAL NOT NULL DEFAULT 0,\n  created_at TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS avance_eventos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  avance REAL NOT NULL,\n  estado TEXT NOT NULL,\n  user_id INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS adelantos (\n  id INTEGER PRIMARY KEY,\n  obra_id INTEGER REFERENCES obras(id),\n  monto REAL NOT NULL,\n  fecha TEXT NOT NULL,\n  nota TEXT NOT NULL DEFAULT '',\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  pago_id INTEGER REFERENCES pagos(id)\n);\n\nCREATE TABLE IF NOT EXISTS pagos (\n  id INTEGER PRIMARY KEY,\n  viernes TEXT NOT NULL UNIQUE,\n  sabado TEXT NOT NULL,\n  trabajo_ejecutado REAL NOT NULL,\n  adelantos REAL NOT NULL,\n  monto REAL NOT NULL,\n  saldo_adelanto REAL NOT NULL DEFAULT 0,\n  detalle_json TEXT NOT NULL,\n  confirmado_por INTEGER NOT NULL REFERENCES users(id),\n  confirmado_at TEXT NOT NULL,\n  firma_png TEXT,\n  firmado_por_nombre TEXT\n);\n\nCREATE TABLE IF NOT EXISTS compras (\n  id INTEGER PRIMARY KEY,\n  proveedor TEXT NOT NULL,\n  monto REAL NOT NULL,\n  obra_id INTEGER NOT NULL REFERENCES obras(id),\n  fecha TEXT NOT NULL,\n  foto_nombre TEXT NOT NULL,\n  foto_mime TEXT NOT NULL,\n  facturado_a TEXT NOT NULL,\n  ruc TEXT NOT NULL,\n  registrado_por INTEGER NOT NULL REFERENCES users(id),\n  created_at TEXT NOT NULL,\n  idempotency_key TEXT,\n  foto_sha256 TEXT\n);\n\nCREATE UNIQUE INDEX IF NOT EXISTS idx_compras_idempotency_key ON compras(idempotency_key);\n\nCREATE INDEX IF NOT EXISTS idx_compras_dedupe ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at);\n\n-- Fotos de comprobantes guardadas en D1 por partes (cada parte < 1 MB)\nCREATE TABLE IF NOT EXISTS fotos (\n  compra_id INTEGER NOT NULL REFERENCES compras(id),\n  parte INTEGER NOT NULL,\n  datos BLOB NOT NULL,\n  PRIMARY KEY (compra_id, parte)\n);\n\nCREATE TABLE IF NOT EXISTS login_intentos (\n  clave TEXT PRIMARY KEY,\n  cuenta INTEGER NOT NULL,\n  reinicio INTEGER NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS meta (\n  clave TEXT PRIMARY KEY,\n  valor INTEGER NOT NULL\n);\nINSERT OR IGNORE INTO meta (clave, valor) VALUES ('revision', 1);\n";
 
 const enc = new TextEncoder();
 
@@ -89,17 +98,34 @@ async function ensureSchema(db) {
   if (!schemaReady) {
     schemaReady = (async () => {
       const row = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").first();
-      if (row) return;
-      const statements = SCHEMA.split(/;\s*\n/)
-        .map((s) => s.replace(/^\s*--.*$/gm, "").trim())
-        .filter(Boolean);
-      await db.batch(statements.map((s) => db.prepare(s)));
+      if (!row) {
+        const statements = SCHEMA.split(/;\s*\n/)
+          .map((s) => s.replace(/^\s*--.*$/gm, "").trim())
+          .filter(Boolean);
+        await db.batch(statements.map((s) => db.prepare(s)));
+      }
+      await migrateSchema(db);
     })().catch((e) => {
       schemaReady = null;
       throw e;
     });
   }
   return schemaReady;
+}
+
+async function migrateSchema(db) {
+  const cols = await db.prepare("PRAGMA table_info(compras)").all();
+  const names = new Set((cols.results || []).map((col) => col.name));
+  if (!names.has("idempotency_key")) {
+    await db.prepare("ALTER TABLE compras ADD COLUMN idempotency_key TEXT").run();
+  }
+  if (!names.has("foto_sha256")) {
+    await db.prepare("ALTER TABLE compras ADD COLUMN foto_sha256 TEXT").run();
+  }
+  await db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_compras_idempotency_key ON compras(idempotency_key)").run();
+  await db.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_compras_dedupe ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at)"
+  ).run();
 }
 
 // Crea las cuentas rives y maestro solo si no existen y si hay secretos con sus claves.
@@ -275,6 +301,55 @@ async function buildCalculo(db) {
     })),
     puedeConfirmar: obras.length > 0 || adelantos.length > 0,
   };
+}
+
+async function sha256Bytes(bytes) {
+  return hex(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+function compraPublica(item) {
+  return {
+    id: item.id, proveedor: item.proveedor, monto: roundMoney(item.monto), obraId: item.obra_id,
+    obraNumero: item.obra_numero, obraNombre: item.obra_nombre, fecha: item.fecha,
+    fotoUrl: `/api/compras/${item.id}/foto`, facturadoA: item.facturado_a, ruc: item.ruc,
+    registradoPor: item.registrado_nombre, createdAt: item.created_at,
+  };
+}
+
+async function compraPorIdempotencia(db, key) {
+  if (!key) return null;
+  return q.get(db, "SELECT id FROM compras WHERE idempotency_key = ?", key);
+}
+
+async function compraDuplicadaReciente(db, { userId, proveedor, monto, obraId, fecha, fotoSha256 }) {
+  const since = new Date(Date.now() - COMPRA_DEDUPE_WINDOW_MS).toISOString();
+  return q.get(
+    db,
+    `SELECT id FROM compras
+     WHERE registrado_por = ? AND proveedor = ? AND monto = ? AND obra_id = ? AND fecha = ?
+       AND foto_sha256 = ? AND created_at >= ?
+     ORDER BY id DESC LIMIT 1`,
+    userId, proveedor, monto, obraId, fecha, fotoSha256, since
+  );
+}
+
+async function respuestaCompraExistente(compraId) {
+  return json({ id: compraId, facturacion: FACTURACION, idempotent: true }, 200);
+}
+
+async function guardarFotoCompra(db, compraId, bytes) {
+  const stmts = [];
+  for (let off = 0, parte = 0; off < bytes.length; off += FOTO_PARTE, parte++) {
+    stmts.push(db.prepare("INSERT INTO fotos (compra_id, parte, datos) VALUES (?, ?, ?)")
+      .bind(compraId, parte, bytes.slice(off, off + FOTO_PARTE)));
+  }
+  try {
+    await db.batch(stmts);
+  } catch (e) {
+    await q.run(db, "DELETE FROM fotos WHERE compra_id = ?", compraId);
+    await q.run(db, "DELETE FROM compras WHERE id = ?", compraId);
+    throw e;
+  }
 }
 
 function detectImage(b) {
@@ -512,14 +587,14 @@ async function api(request, env, ctx, url) {
   }
 
   if (p === "/api/compras" && method === "GET") {
-    const rows = await q.all(db, `SELECT c.*, o.numero AS obra_numero, o.nombre AS obra_nombre, u.nombre AS registrado_nombre
-      FROM compras c JOIN obras o ON o.id = c.obra_id JOIN users u ON u.id = c.registrado_por
-      ORDER BY c.fecha DESC, c.id DESC`);
-    return json({ facturacion: FACTURACION, compras: rows.map((item) => ({
-      id: item.id, proveedor: item.proveedor, monto: roundMoney(item.monto), obraId: item.obra_id,
-      obraNumero: item.obra_numero, obraNombre: item.obra_nombre, fecha: item.fecha,
-      fotoUrl: `/api/compras/${item.id}/foto`, facturadoA: item.facturado_a, ruc: item.ruc,
-      registradoPor: item.registrado_nombre, createdAt: item.created_at })) });
+    const rows = uniqueById(await q.all(db, `SELECT c.id, c.proveedor, c.monto, c.obra_id, c.fecha,
+        c.facturado_a, c.ruc, c.created_at, o.numero AS obra_numero, o.nombre AS obra_nombre,
+        u.nombre AS registrado_nombre
+      FROM compras c
+      JOIN obras o ON o.id = c.obra_id
+      JOIN users u ON u.id = c.registrado_por
+      ORDER BY c.fecha DESC, c.id DESC`));
+    return json({ facturacion: FACTURACION, compras: rows.map(compraPublica) });
   }
 
   if (p === "/api/compras" && method === "POST") {
@@ -544,25 +619,61 @@ async function api(request, env, ctx, url) {
     const image = detectImage(bytes);
     if (!image) return err(400, "La foto debe ser JPG, PNG o WEBP.");
 
-    const fotoNombre = `${crypto.randomUUID()}.${image.ext}`;
-    const ins = await q.run(db, `INSERT INTO compras
-      (proveedor, monto, obra_id, fecha, foto_nombre, foto_mime, facturado_a, ruc, registrado_por, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      proveedor, monto, obraId, fecha, fotoNombre, image.mime, FACTURACION.razonSocial, FACTURACION.ruc, user.id, nowIso());
-    const compraId = ins.meta.last_row_id;
-    const stmts = [];
-    for (let off = 0, parte = 0; off < bytes.length; off += FOTO_PARTE, parte++) {
-      stmts.push(db.prepare("INSERT INTO fotos (compra_id, parte, datos) VALUES (?, ?, ?)")
-        .bind(compraId, parte, bytes.slice(off, off + FOTO_PARTE)));
+    const fotoSha256 = await sha256Bytes(bytes);
+    const clientKey = normalizeIdempotencyKey(form.get("idempotencyKey") || request.headers.get("Idempotency-Key"));
+    if (clientKey) {
+      const existing = await compraPorIdempotencia(db, clientKey);
+      if (existing) return respuestaCompraExistente(existing.id);
+    } else {
+      const recent = await compraDuplicadaReciente(db, {
+        userId: user.id, proveedor, monto, obraId, fecha, fotoSha256,
+      });
+      if (recent) return respuestaCompraExistente(recent.id);
     }
+
+    const fingerprint = compraFingerprint({
+      userId: user.id, proveedor, monto, obraId, fecha, fotoSha256,
+    });
+    const insertKey = clientKey || legacyIdempotencyKey(fingerprint, dedupeBuckets()[0]);
+    if (!clientKey) {
+      for (const bucket of dedupeBuckets()) {
+        const existing = await compraPorIdempotencia(db, legacyIdempotencyKey(fingerprint, bucket));
+        if (existing) return respuestaCompraExistente(existing.id);
+      }
+    }
+
+    const fotoNombre = `${crypto.randomUUID()}.${image.ext}`;
+    let compraId;
     try {
-      await db.batch(stmts);
+      const ins = await q.run(db, `INSERT INTO compras
+        (proveedor, monto, obra_id, fecha, foto_nombre, foto_mime, facturado_a, ruc, registrado_por, created_at, idempotency_key, foto_sha256)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        proveedor, monto, obraId, fecha, fotoNombre, image.mime, FACTURACION.razonSocial, FACTURACION.ruc,
+        user.id, nowIso(), insertKey, fotoSha256);
+      compraId = ins.meta.last_row_id;
     } catch (e) {
-      await q.run(db, "DELETE FROM compras WHERE id = ?", compraId);
+      if (isUniqueConstraintError(e)) {
+        const existing = await compraPorIdempotencia(db, insertKey);
+        if (existing) return respuestaCompraExistente(existing.id);
+      }
       throw e;
     }
+    await guardarFotoCompra(db, compraId, bytes);
     await bump(db);
     return json({ id: compraId, facturacion: FACTURACION }, 201);
+  }
+
+  mm = m(/^\/api\/compras\/(\d+)$/);
+  if (mm && method === "DELETE") {
+    needRole(ROLES.DUENO);
+    const compra = await q.get(db, "SELECT id FROM compras WHERE id = ?", Number(mm[1]));
+    if (!compra) return err(404, "Compra no encontrada.");
+    await db.batch([
+      db.prepare("DELETE FROM fotos WHERE compra_id = ?").bind(compra.id),
+      db.prepare("DELETE FROM compras WHERE id = ?").bind(compra.id),
+    ]);
+    await bump(db);
+    return json({ ok: true });
   }
 
   mm = m(/^\/api\/compras\/(\d+)\/foto$/);
