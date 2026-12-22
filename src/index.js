@@ -129,8 +129,12 @@ async function migrateSchema(db) {
   await db.prepare(
     "CREATE INDEX IF NOT EXISTS idx_compras_dedupe ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at)"
   ).run();
-  const cleanup = await applyComprasDedupeMigrationOnce(db, nowIso());
-  if (cleanup.eliminadas > 0) await bump(db);
+  try {
+    const cleanup = await applyComprasDedupeMigrationOnce(db, nowIso());
+    if (cleanup.eliminadas > 0) await bump(db);
+  } catch (error) {
+    console.error("No se pudieron limpiar las compras duplicadas.", error?.stack || error);
+  }
 }
 
 // Crea las cuentas rives y maestro solo si no existen y si hay secretos con sus claves.

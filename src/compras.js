@@ -179,31 +179,15 @@ export function hayComprasDuplicadas(rows, windowMs = COMPRA_EXACT_DUPLICATE_WIN
   return duplicateCompraIdsToDelete(rows, windowMs).length > 0;
 }
 
-async function compraChildTables(db) {
-  const tables = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).results || [];
-  const children = [];
-  for (const table of tables) {
-    const name = table.name;
-    if (!name || name === "compras" || name.startsWith("sqlite_")) continue;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
-    const fks = (await db.prepare(`PRAGMA foreign_key_list(${name})`).all()).results || [];
-    for (const fk of fks) {
-      if (fk.table === "compras" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(fk.from)) {
-        children.push({ table: name, column: fk.from });
-      }
-    }
-  }
-  if (!children.some((child) => child.table === "fotos" && child.column === "compra_id")) {
-    const fotos = tables.find((table) => table.name === "fotos");
-    if (fotos) children.push({ table: "fotos", column: "compra_id" });
-  }
-  return children;
+function sqlIntList(ids) {
+  const clean = [...new Set((ids || []).map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
+  return clean.join(",");
 }
 
-async function keeperHasChildRows(db, child, keeperId) {
+async function tableExists(db, name) {
   const row = await db
-    .prepare(`SELECT 1 AS ok FROM ${child.table} WHERE ${child.column} = ? LIMIT 1`)
-    .bind(keeperId)
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .bind(name)
     .first();
   return Boolean(row);
 }
@@ -212,29 +196,39 @@ export async function dedupeComprasExactas(db) {
   const rows = (await db.prepare("SELECT * FROM compras ORDER BY id ASC").all()).results || [];
   const clusters = exactDuplicateClusters(rows);
   const deleteIds = [];
-  const children = await compraChildTables(db);
+  const stmts = [];
+  const hasFotos = await tableExists(db, "fotos");
 
   for (const cluster of clusters) {
     const keeper = pickKeeperCompra(cluster);
-    const extras = cluster.filter((row) => Number(row.id) !== Number(keeper.id));
-    for (const extra of extras) {
-      for (const child of children) {
-        if (!(await keeperHasChildRows(db, child, keeper.id))) {
-          await db
-            .prepare(`UPDATE ${child.table} SET ${child.column} = ? WHERE ${child.column} = ?`)
-            .bind(keeper.id, extra.id)
-            .run();
+    const extras = cluster
+      .filter((row) => Number(row.id) !== Number(keeper.id))
+      .map((row) => Number(row.id));
+    if (hasFotos) {
+      const keeperFoto = await db
+        .prepare("SELECT 1 AS ok FROM fotos WHERE compra_id = ? LIMIT 1")
+        .bind(keeper.id)
+        .first();
+      if (!keeperFoto) {
+        for (const extraId of extras) {
+          const extraFoto = await db
+            .prepare("SELECT 1 AS ok FROM fotos WHERE compra_id = ? LIMIT 1")
+            .bind(extraId)
+            .first();
+          if (extraFoto) {
+            stmts.push(db.prepare("UPDATE fotos SET compra_id = ? WHERE compra_id = ?").bind(keeper.id, extraId));
+            break;
+          }
         }
       }
-      deleteIds.push(Number(extra.id));
     }
+    deleteIds.push(...extras);
   }
 
-  for (const id of deleteIds) {
-    const stmts = children.map((child) =>
-      db.prepare(`DELETE FROM ${child.table} WHERE ${child.column} = ?`).bind(id)
-    );
-    stmts.push(db.prepare("DELETE FROM compras WHERE id = ?").bind(id));
+  const idList = sqlIntList(deleteIds);
+  if (idList) {
+    if (hasFotos) stmts.push(db.prepare(`DELETE FROM fotos WHERE compra_id IN (${idList})`));
+    stmts.push(db.prepare(`DELETE FROM compras WHERE id IN (${idList})`));
     await db.batch(stmts);
   }
 
