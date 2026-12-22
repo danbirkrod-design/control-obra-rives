@@ -1,9 +1,10 @@
-const CACHE = "control-obra-shell-v2";
+const CACHE = "control-obra-shell-v5";
 const SHELL = [
   "/",
   "/index.html",
   "/styles.css",
   "/app.js",
+  "/compra-capture.js",
   "/manifest.webmanifest",
   "/icons/icon-192.png",
   "/icons/icon-512.png",

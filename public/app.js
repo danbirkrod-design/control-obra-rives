@@ -1,3 +1,13 @@
+import {
+  bindOnce,
+  clearCaptureSession,
+  createIdempotencyKey,
+  createSubmitLock,
+  loadCaptureSession,
+  markDuplicateCompras,
+  saveCaptureSession,
+} from "./compra-capture.js";
+
 const state = {
   user: null,
   tab: "obras",
@@ -8,6 +18,14 @@ const state = {
   compras: [],
   facturacion: null,
   events: null,
+};
+
+const compraLock = createSubmitLock();
+const storedCapture = loadCaptureSession();
+const compraCapture = {
+  idempotencyKey: storedCapture?.idempotencyKey || createIdempotencyKey(),
+  draft: storedCapture?.draft || null,
+  pendingDeleteId: null,
 };
 
 const loginView = document.getElementById("login-view");
@@ -126,8 +144,8 @@ async function refreshAll(render = true) {
   state.adelantos = adelantos.adelantos;
   state.compras = compras.compras;
   state.facturacion = facturacion;
-  if (render) renderTab();
-  else renderTab();
+  if (compraLock.locked && state.tab === "compras") return;
+  renderTab();
 }
 
 function renderTab() {
@@ -313,20 +331,101 @@ function renderPagos() {
   if (fecha && !fecha.value) fecha.value = c.hoy;
 }
 
+function snapshotCompraDraft() {
+  const form = document.getElementById("compra-form");
+  if (!form) return compraCapture.draft;
+  const file = form.foto?.files?.[0] || compraCapture.draft?.file || null;
+  compraCapture.draft = {
+    proveedor: form.proveedor.value,
+    monto: form.monto.value,
+    obraId: form.obraId.value,
+    fecha: form.fecha.value,
+    file,
+    fileName: file?.name || "",
+  };
+  saveCaptureSession(compraCapture);
+  return compraCapture.draft;
+}
+
+function restoreCompraDraft() {
+  const form = document.getElementById("compra-form");
+  const draft = compraCapture.draft;
+  if (!form || !draft) return;
+  if (draft.proveedor) form.proveedor.value = draft.proveedor;
+  if (draft.monto) form.monto.value = draft.monto;
+  if (draft.obraId) form.obraId.value = draft.obraId;
+  if (draft.fecha) form.fecha.value = draft.fecha;
+  if (draft.file && form.foto && typeof DataTransfer === "function") {
+    const transfer = new DataTransfer();
+    transfer.items.add(draft.file);
+    form.foto.files = transfer.files;
+  }
+  const label = form.querySelector(".file-pick");
+  if (label) label.textContent = draft.fileName || "Tomar o elegir foto";
+}
+
+function resetCompraCapture() {
+  compraCapture.draft = null;
+  compraCapture.idempotencyKey = createIdempotencyKey();
+  compraCapture.pendingDeleteId = null;
+  clearCaptureSession();
+}
+
+function setCompraSubmitUi(busy) {
+  const form = document.getElementById("compra-form");
+  const button = form?.querySelector("button[type=submit]");
+  if (!form || !button) return;
+  button.disabled = busy;
+  button.textContent = busy ? "Guardando compra…" : "Guardar compra";
+  form.querySelectorAll("input, select, button").forEach((el) => {
+    if (el !== button) el.disabled = busy;
+  });
+}
+
+function renderComprasLista() {
+  const listaEl = document.getElementById("compras-lista");
+  if (!listaEl) return;
+  const esDueno = state.user?.rol === "dueno";
+  const compras = markDuplicateCompras(state.compras);
+  listaEl.innerHTML = compras.length
+    ? compras
+        .map((compra) => {
+          const confirming = compraCapture.pendingDeleteId === compra.id;
+          const acciones = esDueno
+            ? confirming
+              ? `<div class="compra-actions">
+                  <p class="muted">¿Eliminar esta compra? Esta acción no se puede deshacer.</p>
+                  <button class="btn danger" type="button" data-confirm-delete="${compra.id}">Sí, eliminar</button>
+                  <button class="btn ghost" type="button" data-cancel-delete="1">Cancelar</button>
+                </div>`
+              : `<div class="compra-actions">
+                  <button class="btn ghost" type="button" data-delete-compra="${compra.id}">Eliminar compra</button>
+                </div>`
+            : "";
+          return `<article class="card${compra.posibleDuplicado ? " duplicate" : ""}">
+        <div class="row"><strong>${escapeHtml(compra.proveedor)}</strong><span class="money">${soles(compra.monto)}</span></div>
+        ${compra.posibleDuplicado ? `<p class="dup-badge">Posible duplicado · mismo proveedor, monto, obra y fecha</p>` : ""}
+        <p class="muted">Obra ${compra.obraNumero} · ${escapeHtml(compra.obraNombre)} · ${fechaCorta(compra.fecha)}</p>
+        <p class="muted">Registró ${escapeHtml(compra.registradoPor)} · ${fechaHora(compra.createdAt)}</p>
+        <img class="thumb" alt="Comprobante de ${escapeAttr(compra.proveedor)}" src="${compra.fotoUrl}" />
+        ${acciones}
+      </article>`;
+        })
+        .join("")
+    : `<article class="card empty">Todavía no hay compras registradas.</article>`;
+}
+
 function renderCompras() {
+  if (compraLock.locked && document.getElementById("compra-form")) {
+    setCompraSubmitUi(true);
+    renderComprasLista();
+    return;
+  }
+
+  snapshotCompraDraft();
   const f = state.facturacion;
   const options = state.obras
     .map((obra) => `<option value="${obra.id}">${obra.etiqueta} · ${escapeHtml(obra.nombre)}</option>`)
-    .join("");
-  const lista = state.compras
-    .map(
-      (compra) => `<article class="card">
-        <div class="row"><strong>${escapeHtml(compra.proveedor)}</strong><span class="money">${soles(compra.monto)}</span></div>
-        <p class="muted">Obra ${compra.obraNumero} · ${escapeHtml(compra.obraNombre)} · ${fechaCorta(compra.fecha)}</p>
-        <p class="muted">Registró ${escapeHtml(compra.registradoPor)}</p>
-        <img class="thumb" alt="Comprobante de ${escapeAttr(compra.proveedor)}" src="${compra.fotoUrl}" />
-      </article>`
-    )
     .join("");
 
   contenido.innerHTML = `
@@ -354,17 +453,14 @@ function renderCompras() {
           : `<p class="muted">Primero debe existir al menos una obra.</p>`
       }
     </article>
-    ${lista || `<article class="card empty">Todavía no hay compras registradas.</article>`}
+    <div id="compras-lista" class="stack"></div>
   `;
 
-  document.getElementById("compra-form")?.addEventListener("submit", onCreateCompra);
-  document.querySelector("#compra-form [name=foto]")?.addEventListener("change", (event) => {
-    const file = event.target.files?.[0];
-    const label = event.target.closest("label")?.querySelector(".file-pick");
-    if (label) label.textContent = file ? file.name : "Tomar o elegir foto";
-  });
+  restoreCompraDraft();
   const fecha = document.querySelector("#compra-form [name=fecha]");
   if (fecha && !fecha.value) fecha.value = state.calculo?.hoy || "";
+  if (compraLock.locked) setCompraSubmitUi(true);
+  renderComprasLista();
 }
 
 async function onCreateObra(event) {
@@ -516,15 +612,69 @@ async function onConfirmPago() {
 
 async function onCreateCompra(event) {
   event.preventDefault();
-  const form = event.currentTarget;
+  if (!compraLock.tryLock()) return;
+  const form = event.target;
+  snapshotCompraDraft();
   const data = new FormData(form);
+  data.set("idempotencyKey", compraCapture.idempotencyKey);
+  setCompraSubmitUi(true);
+  saveCaptureSession(compraCapture);
   try {
-    await api("/api/compras", { method: "POST", body: data });
+    await api("/api/compras", {
+      method: "POST",
+      body: data,
+      headers: { "Idempotency-Key": compraCapture.idempotencyKey },
+    });
+    resetCompraCapture();
+    form.reset();
     flash("Compra registrada.");
+    compraLock.unlock();
+    await refreshAll();
+  } catch (error) {
+    compraLock.unlock();
+    setCompraSubmitUi(false);
+    flash(error.message, true);
+  }
+}
+
+async function onDeleteCompra(compraId) {
+  try {
+    await api(`/api/compras/${compraId}`, { method: "DELETE", body: "{}" });
+    compraCapture.pendingDeleteId = null;
+    flash("Compra eliminada.");
     await refreshAll();
   } catch (error) {
     flash(error.message, true);
   }
+}
+
+function onContenidoClick(event) {
+  const deleteBtn = event.target.closest("[data-delete-compra]");
+  if (deleteBtn) {
+    compraCapture.pendingDeleteId = Number(deleteBtn.dataset.deleteCompra);
+    renderComprasLista();
+    document.querySelector("[data-cancel-delete]")?.scrollIntoView({ block: "center", behavior: "smooth" });
+    return;
+  }
+  if (event.target.closest("[data-cancel-delete]")) {
+    compraCapture.pendingDeleteId = null;
+    renderComprasLista();
+    return;
+  }
+  const confirmBtn = event.target.closest("[data-confirm-delete]");
+  if (confirmBtn) onDeleteCompra(Number(confirmBtn.dataset.confirmDelete));
+}
+
+function onContenidoChange(event) {
+  if (event.target?.name !== "foto" || !event.target.closest("#compra-form")) return;
+  const file = event.target.files?.[0] || null;
+  const label = event.target.closest("label")?.querySelector(".file-pick");
+  if (label) label.textContent = file ? file.name : "Tomar o elegir foto";
+  snapshotCompraDraft();
+}
+
+function onContenidoSubmit(event) {
+  if (event.target?.id === "compra-form") onCreateCompra(event);
 }
 
 function escapeHtml(value) {
@@ -567,10 +717,18 @@ document.getElementById("logout-btn").addEventListener("click", async () => {
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (state.tab === "compras") snapshotCompraDraft();
     state.tab = btn.dataset.tab;
     renderTab();
   });
 });
+
+bindOnce(contenido, "submit", onContenidoSubmit, "__compraSubmitBound");
+bindOnce(contenido, "change", onContenidoChange, "__compraChangeBound");
+bindOnce(contenido, "click", onContenidoClick, "__compraClickBound");
+bindOnce(contenido, "input", (event) => {
+  if (event.target?.closest?.("#compra-form")) snapshotCompraDraft();
+}, "__compraInputBound");
 
 (async function boot() {
   try {

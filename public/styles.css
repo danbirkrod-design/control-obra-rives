@@ -203,6 +203,23 @@ textarea { min-height: 84px; resize: vertical; }
   color: var(--muted);
 }
 
+.card.duplicate {
+  border-color: #d7a15a;
+  background: #fff8ec;
+}
+.dup-badge {
+  margin: 8px 0 0;
+  color: var(--amber-dark);
+  font-size: 13px;
+  font-weight: 750;
+}
+.compra-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-bottom: 8px;
+}
+
 @media (min-width: 720px) {
   .main-view, .login-view { max-width: 480px; margin: 0 auto; }
   .tabbar { left: 50%; right: auto; width: 480px; transform: translateX(-50%); }

@@ -75,8 +75,16 @@ CREATE TABLE IF NOT EXISTS compras (
   facturado_a TEXT NOT NULL,
   ruc TEXT NOT NULL,
   registrado_por INTEGER NOT NULL REFERENCES users(id),
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  idempotency_key TEXT,
+  foto_sha256 TEXT
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_compras_idempotency_key
+  ON compras(idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_compras_dedupe
+  ON compras(registrado_por, proveedor, monto, obra_id, fecha, foto_sha256, created_at);
 
 -- Fotos de comprobantes guardadas en D1 por partes (cada parte < 1 MB)
 CREATE TABLE IF NOT EXISTS fotos (
